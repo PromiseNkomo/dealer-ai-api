@@ -7,88 +7,227 @@ import pandas as pd
 from datetime import datetime, timedelta
 import os
 import requests
-import sqlite3
 import hashlib
 import uuid
+from contextlib import asynccontextmanager
 
-app = FastAPI()
+from psycopg_pool import ConnectionPool
 
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+if not DATABASE_URL:
+    raise RuntimeError(
+        "DATABASE_URL is not set. Create a PostgreSQL database on Render "
+        "and add its internal connection string as DATABASE_URL."
+    )
+
+db_pool = ConnectionPool(
+    DATABASE_URL,
+    min_size=1,
+    max_size=10,
+    open=False,
+)
+
+
+def init_database():
+    with db_pool.connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id BIGSERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password TEXT NOT NULL,
+                    token TEXT,
+                    plan TEXT DEFAULT 'free',
+                    usage_count INTEGER DEFAULT 0,
+                    is_active INTEGER DEFAULT 0,
+                    expiry_date TIMESTAMP NULL
+                )
+            """)
+        conn.commit()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db_pool.open(wait=True)
+    init_database()
+    yield
+    db_pool.close()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+# ============================================================
 # CORS
+# ============================================================
+
+FRONTEND_URL = os.getenv("FRONTEND_URL", "*")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[FRONTEND_URL] if FRONTEND_URL != "*" else ["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ============================================================
+# BASIC ENDPOINT
+# ============================================================
 
 @app.get("/")
 def root():
     return {"status": "API is running"}
 
+
+# ============================================================
+# DEBUG ENVIRONMENT
+# ============================================================
+
+@app.get("/debug-environment")
+def debug_environment():
+    import sys
+    import sklearn
+    import joblib
+    import numpy
+    import scipy
+    import pandas
+
+    return {
+        "python": sys.version,
+        "sklearn": sklearn.__version__,
+        "joblib": joblib.__version__,
+        "numpy": numpy.__version__,
+        "scipy": scipy.__version__,
+        "pandas": pandas.__version__,
+        "sklearn_loss_exists": os.path.exists(
+            os.path.join(os.path.dirname(sklearn.__file__), "_loss")
+        )
+    }
+
+
+# ============================================================
+# CONSTANTS
+# ============================================================
+
 EXCHANGE_RATE = 18
 FREE_LIMIT = 5
 
-# DATABASE
-conn = sqlite3.connect("dealer.db", check_same_thread=False)
-cursor = conn.cursor()
 
-cursor.execute("""
-CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email TEXT UNIQUE,
-    password TEXT,
-    token TEXT,
-    plan TEXT DEFAULT 'free',
-    usage_count INTEGER DEFAULT 0,
-    is_active INTEGER DEFAULT 0,
-    expiry_date TEXT
-)
-""")
+# ============================================================
+# DEBUG MODEL
+# ============================================================
 
-conn.commit()
+@app.get("/debug-model")
+def debug_model():
+    filename = "car_price_model.pkl"
 
+    if not os.path.exists(filename):
+        return {
+            "exists": False,
+            "message": "Model file does not exist yet."
+        }
+
+    with open(filename, "rb") as f:
+        file_hash = hashlib.sha256(f.read()).hexdigest()
+
+    return {
+        "exists": True,
+        "filename": filename,
+        "size_bytes": os.path.getsize(filename),
+        "sha256": file_hash
+    }
+
+
+# ============================================================
 # HELPERS
+# ============================================================
+
 def hash_password(password):
     return hashlib.sha256(password.encode()).hexdigest()
+
 
 def create_token():
     return str(uuid.uuid4())
 
+
+def expiry_to_iso(expiry):
+    if expiry is None:
+        return None
+
+    if isinstance(expiry, datetime):
+        return expiry.isoformat()
+
+    return str(expiry)
+
+
 def get_user(token: str):
-
-    cursor.execute("SELECT * FROM users WHERE token=?", (token,))
-    user = cursor.fetchone()
-
-    if not user:
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    user_id = user[0]
-    expiry = user[7]
-
-    if expiry:
-        expiry_date = datetime.fromisoformat(expiry)
-
-        if datetime.now() > expiry_date:
+    with db_pool.connection() as conn:
+        with conn.cursor() as cursor:
             cursor.execute(
-                "UPDATE users SET is_active=0, plan='free' WHERE id=?",
-                (user_id,)
-            )
-            conn.commit()
-
-            cursor.execute(
-                "SELECT * FROM users WHERE id=?",
-                (user_id,)
+                """
+                SELECT id, email, password, token, plan,
+                       usage_count, is_active, expiry_date
+                FROM users
+                WHERE token = %s
+                """,
+                (token,)
             )
 
             user = cursor.fetchone()
 
-    return user
+            if not user:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Unauthorized"
+                )
 
+            user_id = user[0]
+            expiry = user[7]
+
+            if expiry and datetime.now() > expiry:
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET is_active = 0,
+                        plan = 'free'
+                    WHERE id = %s
+                    """,
+                    (user_id,)
+                )
+
+                conn.commit()
+
+                cursor.execute(
+                    """
+                    SELECT id, email, password, token, plan,
+                           usage_count, is_active, expiry_date
+                    FROM users
+                    WHERE id = %s
+                    """,
+                    (user_id,)
+                )
+
+                user = cursor.fetchone()
+
+            return user
+
+
+# ============================================================
 # MODELS
+# ============================================================
+
 class UserAuth(BaseModel):
     email: str
     password: str
+
 
 class Vehicle(BaseModel):
     manufacturer: Optional[str] = ""
@@ -102,140 +241,223 @@ class Vehicle(BaseModel):
     odometer: Optional[int] = 0
     price: Optional[float] = 0
 
-# AUTH
+
+# ============================================================
+# AUTH - SIGNUP
+# ============================================================
+
 @app.post("/signup")
 def signup(user: UserAuth):
-
     try:
-        cursor.execute(
-            "INSERT INTO users (email, password) VALUES (?,?)",
-            (user.email, hash_password(user.password))
-        )
+        with db_pool.connection() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO users (email, password)
+                    VALUES (%s, %s)
+                    """,
+                    (user.email, hash_password(user.password))
+                )
 
-        conn.commit()
+            conn.commit()
 
         return {"message": "User created"}
 
-    except:
+    except Exception:
         raise HTTPException(
             status_code=400,
             detail="User already exists"
         )
 
+
+# ============================================================
+# AUTH - LOGIN
+# ============================================================
+
 @app.post("/login")
 def login(user: UserAuth):
+    with db_pool.connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE email = %s
+                  AND password = %s
+                """,
+                (user.email, hash_password(user.password))
+            )
 
-    cursor.execute(
-        "SELECT id FROM users WHERE email=? AND password=?",
-        (user.email, hash_password(user.password))
-    )
+            u = cursor.fetchone()
 
-    u = cursor.fetchone()
+            if not u:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid credentials"
+                )
 
-    if not u:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid credentials"
-        )
+            token = create_token()
 
-    token = create_token()
+            cursor.execute(
+                """
+                UPDATE users
+                SET token = %s
+                WHERE id = %s
+                """,
+                (token, u[0])
+            )
 
-    cursor.execute(
-        "UPDATE users SET token=? WHERE id=?",
-        (token, u[0])
-    )
-
-    conn.commit()
+        conn.commit()
 
     return {"token": token}
 
+
+# ============================================================
+# CURRENT USER
+# ============================================================
+
 @app.get("/me")
 def get_me(token: str):
-
     user = get_user(token)
 
     return {
         "plan": user[4],
         "usage": user[5],
         "is_active": user[6],
-        "expiry": user[7]
+        "expiry": expiry_to_iso(user[7])
     }
 
-# ACTIVATE USER
+
+# ============================================================
+# TEMPORARY MANUAL ACTIVATION
+#
+# IMPORTANT:
+# This endpoint is kept only so we can test the SaaS flow.
+# It must be replaced by a protected admin action/payment
+# webhook before accepting real customer payments.
+# ============================================================
+
 @app.get("/activate")
 def activate_user(email: str):
-
     expiry = datetime.now() + timedelta(days=30)
 
-    cursor.execute(
-        "SELECT * FROM users WHERE email=?",
-        (email,)
-    )
+    with db_pool.connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id
+                FROM users
+                WHERE email = %s
+                """,
+                (email,)
+            )
 
-    user = cursor.fetchone()
+            user = cursor.fetchone()
 
-    if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found"
-        )
+            if not user:
+                raise HTTPException(
+                    status_code=404,
+                    detail="User not found"
+                )
 
-    cursor.execute(
-        "UPDATE users SET plan='pro', is_active=1, expiry_date=? WHERE email=?",
-        (expiry.isoformat(), email)
-    )
+            cursor.execute(
+                """
+                UPDATE users
+                SET plan = 'pro',
+                    is_active = 1,
+                    expiry_date = %s
+                WHERE email = %s
+                """,
+                (expiry, email)
+            )
 
-    conn.commit()
+        conn.commit()
 
     return {"message": f"{email} activated"}
 
+
+# ============================================================
 # MODEL FILES
+# ============================================================
+
 PRICE_MODEL_ID = "11b8EYK2lhqNI0KCvceh-_BpNtyQ3poTk"
 SPEED_MODEL_ID = "19eOVHDOqWFCi-U_vfKvAEEplQmhgqFFq"
 COLUMNS_MODEL_ID = "1juBiA4Zaoh6FLrbMayZYVaxY63CjHLQ8"
 
+
 def download_file(file_id, filename):
-
-    if os.path.exists(filename):
-        return
-
     URL = "https://drive.google.com/uc?export=download"
 
-    session = requests.Session()
-
-    response = session.get(
+    response = requests.get(
         URL,
         params={"id": file_id},
-        stream=True
+        stream=True,
+        timeout=60
     )
 
-    with open(filename, "wb") as f:
+    response.raise_for_status()
+
+    temp_filename = filename + ".tmp"
+
+    with open(temp_filename, "wb") as f:
         for chunk in response.iter_content(8192):
             if chunk:
                 f.write(chunk)
+
+    os.replace(temp_filename, filename)
+
+    print(
+        f"Downloaded {filename}: "
+        f"{os.path.getsize(filename)} bytes"
+    )
+
 
 price_model = None
 speed_model = None
 model_columns = None
 
-def load_models():
 
+def load_models():
     global price_model, speed_model, model_columns
 
-    if price_model is None:
+    try:
+        if (
+            price_model is None
+            or speed_model is None
+            or model_columns is None
+        ):
+            print("=== DEALERNEXUS MODEL LOADING START ===")
 
-        download_file(PRICE_MODEL_ID, "car_price_model.pkl")
-        download_file(SPEED_MODEL_ID, "speed_model.pkl")
-        download_file(COLUMNS_MODEL_ID, "model_columns.pkl")
+            print("Downloading/loading price model...")
+            download_file(PRICE_MODEL_ID, "car_price_model.pkl")
 
-        price_model = joblib.load("car_price_model.pkl")
-        speed_model = joblib.load("speed_model.pkl")
-        model_columns = joblib.load("model_columns.pkl")
+            print("Downloading/loading speed model...")
+            download_file(SPEED_MODEL_ID, "speed_model.pkl")
 
-    return price_model, speed_model, model_columns
+            print("Downloading/loading model columns...")
+            download_file(COLUMNS_MODEL_ID, "model_columns.pkl")
+
+            print("Loading car_price_model.pkl...")
+            price_model = joblib.load("car_price_model.pkl")
+
+            print("Loading speed_model.pkl...")
+            speed_model = joblib.load("speed_model.pkl")
+
+            print("Loading model_columns.pkl...")
+            model_columns = joblib.load("model_columns.pkl")
+
+            print("=== ALL MODELS LOADED SUCCESSFULLY ===")
+
+        return price_model, speed_model, model_columns
+
+    except Exception as e:
+        print("=== DEALERNEXUS MODEL LOADING ERROR ===")
+        print(type(e).__name__)
+        print(str(e))
+        raise
+
 
 def build_price_features(df, model_columns):
-
     X = pd.DataFrame(
         0,
         index=df.index,
@@ -254,9 +476,7 @@ def build_price_features(df, model_columns):
         "drive",
         "type"
     ]:
-
         for i, val in df[col].fillna("").items():
-
             feature = f"{col}_{str(val).lower()}"
 
             if feature in X.columns:
@@ -264,10 +484,13 @@ def build_price_features(df, model_columns):
 
     return X[model_columns]
 
+
+# ============================================================
 # ANALYZE
+# ============================================================
+
 @app.post("/analyze")
 def analyze_vehicle(data: Vehicle, token: str):
-
     user = get_user(token)
 
     if user[6] == 0:
@@ -297,12 +520,18 @@ def analyze_vehicle(data: Vehicle, token: str):
 
     profit = float(predicted_price - data.price)
 
-    cursor.execute(
-        "UPDATE users SET usage_count = usage_count + 1 WHERE id=?",
-        (user[0],)
-    )
+    with db_pool.connection() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE users
+                SET usage_count = usage_count + 1
+                WHERE id = %s
+                """,
+                (user[0],)
+            )
 
-    conn.commit()
+        conn.commit()
 
     signal = "BUY" if profit > 0 else "AVOID"
 
@@ -317,10 +546,13 @@ def analyze_vehicle(data: Vehicle, token: str):
         "signal": signal
     }
 
+
+# ============================================================
 # INVENTORY
+# ============================================================
+
 @app.post("/inventory")
 def analyze_inventory(data: List[Vehicle], token: str):
-
     user = get_user(token)
 
     if user[6] == 0:
@@ -334,13 +566,11 @@ def analyze_inventory(data: List[Vehicle], token: str):
     results = []
 
     for vehicle in data:
-
         try:
-
             if (
-                vehicle.year is None or
-                vehicle.odometer is None or
-                vehicle.price is None
+                vehicle.year is None
+                or vehicle.odometer is None
+                or vehicle.price is None
             ):
                 continue
 
@@ -348,7 +578,10 @@ def analyze_inventory(data: List[Vehicle], token: str):
 
             df["car_age"] = datetime.now().year - df["year"]
 
-            price_input = build_price_features(df, model_columns)
+            price_input = build_price_features(
+                df,
+                model_columns
+            )
 
             predicted_price = float(
                 price_model.predict(price_input)[0] * EXCHANGE_RATE
@@ -370,7 +603,7 @@ def analyze_inventory(data: List[Vehicle], token: str):
                 "signal": signal
             })
 
-        except:
+        except Exception:
             continue
 
     return results
